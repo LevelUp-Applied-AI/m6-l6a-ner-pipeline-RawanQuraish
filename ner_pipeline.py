@@ -23,7 +23,8 @@ def load_data(filepath="data/climate_articles.csv"):
         DataFrame with columns: id, text, source, language, category.
     """
     # TODO: Load the CSV and return the DataFrame
-    pass
+    df = pd.read_csv(filepath)
+    return df
 
 
 def explore_data(df):
@@ -41,7 +42,27 @@ def explore_data(df):
     """
     # TODO: Compute shape, language/category value_counts, and word-count
     #       statistics on df['text']
-    pass
+
+    shape = df.shape
+
+    lang_counts = df["language"].value_counts().to_dict()
+
+    category_counts = df["category"].value_counts().to_dict()
+
+    text_lengths = df["text"].dropna().apply(lambda x: len(x.split()))
+
+    text_length_stats = {
+        "mean": text_lengths.mean(),
+        "min": text_lengths.min(),
+        "max": text_lengths.max()
+    }
+
+    return {
+        "shape": shape,
+        "lang_counts": lang_counts,
+        "category_counts": category_counts,
+        "text_length_stats": text_length_stats
+    }
 
 
 def preprocess_text(text, nlp):
@@ -59,7 +80,22 @@ def preprocess_text(text, nlp):
     """
     # TODO: NFC-normalize the text, run it through nlp(), drop
     #       punctuation/whitespace tokens, return lowercased lemmas
-    pass
+    import unicodedata
+
+    # 1. Unicode normalization
+    text = unicodedata.normalize("NFC", text)
+
+    # 2. Run spaCy pipeline
+    doc = nlp(text)
+
+    # 3. Filter tokens + lemmatize
+    tokens = [
+        token.lemma_.lower()
+        for token in doc
+        if not token.is_punct and not token.is_space
+    ]
+
+    return tokens
 
 
 def extract_spacy_entities(df, nlp):
@@ -75,7 +111,26 @@ def extract_spacy_entities(df, nlp):
     """
     # TODO: Filter df to English rows, process each text with nlp,
     #       collect entities into rows, return as a DataFrame
-    pass
+    results = []
+
+    df_en = df[df["language"] == "en"]
+
+    for _, row in df_en.iterrows():
+        text_id = row["id"]
+        text = row["text"]
+
+        doc = nlp(text)
+
+        for ent in doc.ents:
+            results.append({
+                "text_id": text_id,
+                "entity_text": ent.text,
+                "entity_label": ent.label_,
+                "start_char": ent.start_char,
+                "end_char": ent.end_char
+            })
+
+    return pd.DataFrame(results)
 
 
 def extract_hf_entities(df, ner_pipeline):
@@ -94,7 +149,56 @@ def extract_hf_entities(df, ner_pipeline):
     # TODO: Filter df to English rows, run each text through
     #       ner_pipeline, merge ## subword tokens, strip B-/I- prefix
     #       from labels (IOB format), return as a DataFrame
-    pass
+    results = []
+
+    df_en = df[df["language"] == "en"]
+
+    for _, row in df_en.iterrows():
+        text_id = row["id"]
+        text = row["text"]
+
+        ner_results = ner_pipeline(text)
+
+        current_entity = ""
+        current_label = ""
+        start_char = None
+        end_char = None
+
+        for ent in ner_results:
+
+            word = ent["word"]
+            label = ent["entity"]
+            start = ent["start"]
+            end = ent["end"]
+
+            if word.startswith("##"):
+                current_entity += word[2:]
+                end_char = end
+            else:
+                if current_entity:
+                    results.append({
+                        "text_id": text_id,
+                        "entity_text": current_entity,
+                        "entity_label": current_label.replace("B-", "").replace("I-", ""),
+                        "start_char": start_char,
+                        "end_char": end_char
+                    })
+
+                current_entity = word
+                current_label = label
+                start_char = start
+                end_char = end
+
+        if current_entity:
+            results.append({
+                "text_id": text_id,
+                "entity_text": current_entity,
+                "entity_label": current_label.replace("B-", "").replace("I-", ""),
+                "start_char": start_char,
+                "end_char": end_char
+            })
+
+    return pd.DataFrame(results)
 
 
 def compare_ner_outputs(spacy_df, hf_df):
@@ -117,8 +221,28 @@ def compare_ner_outputs(spacy_df, hf_df):
     # TODO: Count entities per label for each system, compute totals,
     #       and derive the three overlap sets by matching on
     #       (text_id, entity_text)
-    pass
+    total_spacy = len(spacy_df)
+    total_hf = len(hf_df)
 
+    spacy_counts = spacy_df["entity_label"].value_counts().to_dict()
+    hf_counts = hf_df["entity_label"].value_counts().to_dict()
+
+    spacy_set = set(zip(spacy_df["text_id"], spacy_df["entity_text"]))
+    hf_set = set(zip(hf_df["text_id"], hf_df["entity_text"]))
+
+    both = spacy_set & hf_set
+    spacy_only = spacy_set - hf_set
+    hf_only = hf_set - spacy_set
+
+    return {
+        "spacy_counts": spacy_counts,
+        "hf_counts": hf_counts,
+        "total_spacy": total_spacy,
+        "total_hf": total_hf,
+        "both": both,
+        "spacy_only": spacy_only,
+        "hf_only": hf_only
+    }
 
 def evaluate_ner(predicted_df, gold_df):
     """Evaluate NER predictions against gold-standard annotations.
@@ -138,7 +262,43 @@ def evaluate_ner(predicted_df, gold_df):
     """
     # TODO: Match predicted entities to gold entities by text_id +
     #       entity_text + entity_label, compute precision/recall/F1
-    pass
+    predicted_set = set(
+        zip(
+            predicted_df["text_id"],
+            predicted_df["entity_text"],
+            predicted_df["entity_label"]
+        )
+    )
+
+    gold_set = set(
+        zip(
+            gold_df["text_id"],
+            gold_df["entity_text"],
+            gold_df["entity_label"]
+        )
+    )
+
+    tp = len(predicted_set & gold_set)
+
+    fp = len(predicted_set - gold_set)
+
+    fn = len(gold_set - predicted_set)
+
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0
+    recall = tp / (tp + fn) if (tp + fn) > 0 else 0
+
+
+    f1 = (
+        2 * precision * recall / (precision + recall)
+        if (precision + recall) > 0
+        else 0
+    )
+
+    return {
+        "precision": precision,
+        "recall": recall,
+        "f1": f1
+    }
 
 
 if __name__ == "__main__":
